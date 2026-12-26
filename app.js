@@ -549,13 +549,14 @@
       btn.hidden = false;
       btn.onclick = function () {
         perm.call(window.DeviceOrientationEvent).then(function (res) {
-          if (res === 'granted') { listen(); btn.hidden = true; }
+          if (res === 'granted') { btn.hidden = true; }
           else toast('Motion access was denied. Drag the rail instead.');
         }).catch(function () { toast('Motion is not available here. Drag the rail.'); });
       };
-    } else {
-      listen();
     }
+    // listen anyway: on Android and desktop the events arrive without a prompt,
+    // and on iOS nothing arrives until permission is granted
+    listen();
   }
 
   function listen() {
