@@ -1,6 +1,6 @@
 # 🏓 Pong Party
 
-**Two players, four devices, one table.** Your phone is the paddle. Another device is the table. Play from two different rooms.
+**Two players, three or four devices, one table.** Your phone is the paddle. Another device is the table. Play from two different rooms.
 
 A real-time duel over the internet with no game server of ours: the party leader's device runs the match and the rest of the party follows over a public MQTT relay.
 
