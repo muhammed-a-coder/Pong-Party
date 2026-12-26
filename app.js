@@ -107,6 +107,7 @@
     codeOnScreenMs: null,
     joinTapMs: null,
     joinToHostMs: null,
+    partyOnlineMs: null,
     playTapMs: null,
     playToFrameMs: null,
     playToFrameClientMs: null,
@@ -244,6 +245,7 @@
   function partyOnline() {
     if (NET.ready) return;
     NET.ready = true;
+    if (M.createTapMs !== null && M.partyOnlineMs === null) M.partyOnlineMs = nowMs() - M.createTapMs;
     clearInterval(NET.beat);
     if (state.isHost) {
       relayState('ok', 'Party open. Waiting for devices.', false);
@@ -564,6 +566,11 @@
   function enterPlay() {
     state.phase = 'play';
     $('#over').hidden = true;
+    if (!state.myRole) {
+      // the party manager took no slot: their device watches the match
+      if (state.isHost) { show('#table'); startTable(0); }
+      return;
+    }
     var job = jobOf(state.myRole);
     var side = sideOf(state.myRole);
     if (job === 'screen') {
@@ -586,7 +593,10 @@
     $('#n2').textContent = 'P2';
     document.body.dataset.table = window.innerHeight > window.innerWidth ? 'portrait' : 'landscape';
 
-    window.addEventListener('resize', onResize);
+    if (!state.resizeBound) {
+      state.resizeBound = true;
+      window.addEventListener('resize', onResize);
+    }
   }
 
   function onResize() {
@@ -669,6 +679,7 @@
   }
 
   function padTick(ts) {
+    if (!state.myRole) return;
     pad.pos += (pad.target - pad.pos) * 0.3;
     renderPad();
     if (ts - pad.lastSent > 33) {
