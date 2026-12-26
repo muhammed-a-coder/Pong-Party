@@ -661,6 +661,13 @@
   /* ---------------- boot ---------------- */
 
   function init() {
+    // a small window onto the running match, handy when a party misbehaves
+    window.PongParty = {
+      state: state,
+      pad: pad,
+      snapshot: function () { return state.game ? state.game.snapshot() : null; }
+    };
+
     bind();
     state.game = Pong.createGame();
     state.game.onHit = function (side, offset) { Pong.audio.hit(side, offset); };
