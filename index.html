@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body data-view="home">
 
@@ -28,6 +28,17 @@
       <p class="kicker">Two players · four devices · one table</p>
       <h1 class="logo"><span>Pong</span><em>Party</em></h1>
       <p class="blurb">Your phone becomes the paddle. Another device becomes the table. Four devices, two rooms, one match.</p>
+
+      <div class="setup" id="setup" role="radiogroup" aria-label="Party setup">
+        <button class="setup-opt is-on" type="button" data-mode="3" role="radio" aria-checked="true">
+          <span class="setup-name">Three devices</span>
+          <span class="setup-sub">One table, two paddles</span>
+        </button>
+        <button class="setup-opt" type="button" data-mode="4" role="radio" aria-checked="false">
+          <span class="setup-name">Four devices</span>
+          <span class="setup-sub">A table each</span>
+        </button>
+      </div>
 
       <div class="home-actions">
         <button id="createBtn" class="big-btn" type="button">Create party</button>
@@ -63,7 +74,7 @@
       <button class="link relay-retry" id="relayRetry" type="button" hidden>Retry now</button>
     </div>
 
-    <p class="lobby-lead">Pick this device's job. Four slots, one device each.</p>
+    <p class="lobby-lead" id="lobbyLead">Pick this device's job. Four slots, one device each.</p>
     <div class="roles" id="roles"></div>
 
     <footer class="lobby-foot">
@@ -125,7 +136,7 @@
 
 <div class="toast" id="toast" hidden></div>
 
-<script src="game.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="game.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

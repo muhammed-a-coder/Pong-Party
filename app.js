@@ -5,15 +5,26 @@
   'use strict';
 
   var $ = function (s) { return document.querySelector(s); };
-  var ROLES = [
-    { id: 'p1s', player: 1, job: 'screen', label: 'Player 1', jobLabel: 'Table' },
-    { id: 'p1p', player: 1, job: 'paddle', label: 'Player 1', jobLabel: 'Paddle' },
-    { id: 'p2s', player: 2, job: 'screen', label: 'Player 2', jobLabel: 'Table' },
-    { id: 'p2p', player: 2, job: 'paddle', label: 'Player 2', jobLabel: 'Paddle' }
-  ];
+  /* two shapes of party: one shared table with a paddle each (the shape two
+     people in one room actually have), or a table per player */
+  var ROLE_SETS = {
+    3: [
+      { id: 'tab', player: 0, job: 'screen', label: 'Table', jobLabel: 'Shared screen' },
+      { id: 'p1p', player: 1, job: 'paddle', label: 'Player 1', jobLabel: 'Paddle' },
+      { id: 'p2p', player: 2, job: 'paddle', label: 'Player 2', jobLabel: 'Paddle' }
+    ],
+    4: [
+      { id: 'p1s', player: 1, job: 'screen', label: 'Player 1', jobLabel: 'Table' },
+      { id: 'p1p', player: 1, job: 'paddle', label: 'Player 1', jobLabel: 'Paddle' },
+      { id: 'p2s', player: 2, job: 'screen', label: 'Player 2', jobLabel: 'Table' },
+      { id: 'p2p', player: 2, job: 'paddle', label: 'Player 2', jobLabel: 'Paddle' }
+    ]
+  };
+  function rolesFor(mode) { return ROLE_SETS[mode === 4 ? 4 : 3]; }
   var CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   var state = {
     code: '',
+    mode: 3,            // 3 = one shared table + two paddles, 4 = a table each
     isHost: false,
     peer: null,
     myRole: null,
@@ -59,12 +70,14 @@
   }
 
   function roleById(id) {
-    for (var i = 0; i < ROLES.length; i++) if (ROLES[i].id === id) return ROLES[i];
+    var set = rolesFor(state.mode);
+    for (var i = 0; i < set.length; i++) if (set[i].id === id) return set[i];
     return null;
   }
 
-  function sideOf(id) { return id && id.charAt(1) === '2' ? 2 : 1; }
-  function jobOf(id) { return id && id.charAt(2) === 's' ? 'screen' : 'paddle'; }
+  // the shared table has no side: one screen serves both players and the court never flips
+  function sideOf(id) { return !id || id === 'tab' ? 0 : (id.charAt(1) === '2' ? 2 : 1); }
+  function jobOf(id) { return id === 'tab' ? 'screen' : (id && id.charAt(2) === 's' ? 'screen' : 'paddle'); }
 
   /* ---------------- transport ----------------
      A public MQTT broker over WebSocket is the relay: two topics per
@@ -420,6 +433,7 @@
       if (msg.born && Date.now() - msg.born > 300000) return;
       if (msg.host && state.hostId && msg.host !== state.hostId) return;
       if (msg.host) state.hostId = msg.host;
+      if (msg.mode) state.mode = msg.mode === 4 ? 4 : 3;
       NET.sawLobby = true;
       state.slots = msg.slots || {};
       state.orients = msg.orients || state.orients;
@@ -439,6 +453,7 @@
       t: 'lobby',
       slots: state.slots,
       orients: state.orients,
+      mode: state.mode,
       host: NET.myId,
       born: state.born,
       phase: state.phase === 'play' || state.phase === 'over' ? state.phase : 'lobby'
@@ -479,7 +494,14 @@
     var box = $('#roles');
     if (!box) return;
     box.innerHTML = '';
-    ROLES.forEach(function (r) {
+    box.className = 'roles mode-' + (state.mode === 4 ? 4 : 3);
+    var lead = $('#lobbyLead');
+    if (lead) {
+      lead.textContent = state.mode === 3
+        ? 'One table for both players. Pick this device\'s job.'
+        : 'A table each. Pick this device\'s job.';
+    }
+    rolesFor(state.mode).forEach(function (r) {
       var mine = state.myRole === r.id;
       var occupied = !!state.slots[r.id] && !mine;
       var el = document.createElement('button');
@@ -521,7 +543,7 @@
 
   function filledCount() {
     var n = 0;
-    ROLES.forEach(function (r) { if (state.slots[r.id]) n++; });
+    rolesFor(state.mode).forEach(function (r) { if (state.slots[r.id]) n++; });
     return n;
   }
 
@@ -531,13 +553,14 @@
     if (state.isHost) {
       btn.hidden = false;
       var n = filledCount();
+      var need = rolesFor(state.mode).length;
       var online = NET.ready && NET.clients.length > 0;
-      btn.disabled = n < 4 || !online;
+      btn.disabled = n < need || !online;
       $('#lobbyHint').textContent = !online
         ? 'The party needs the relay before it can start.'
-        : n < 4
-          ? (4 - n) + ' slot' + (4 - n === 1 ? '' : 's') + ' still empty. Every device picks a job.'
-          : 'All four slots filled. Start the match when everyone is holding their phone.';
+        : n < need
+          ? (need - n) + ' slot' + (need - n === 1 ? '' : 's') + ' still empty. Every device picks a job.'
+          : 'All ' + need + ' slots filled. Start the match when everyone is holding their phone.';
     } else {
       btn.hidden = true;
       $('#lobbyHint').textContent = state.myRole
@@ -549,7 +572,7 @@
   /* ---------------- match ---------------- */
 
   function startMatch() {
-    if (!state.isHost || filledCount() < 4) return;
+    if (!state.isHost || filledCount() < rolesFor(state.mode).length) return;
     if (!NET.clients.length) { toast('Still connecting to the relay'); return; }
     M.playTapMs = nowMs();
     M.frameMark = null;
@@ -576,7 +599,9 @@
     if (job === 'screen') {
       show('#table');
       startTable(side);
-      send({ t: 'orient', o: window.innerHeight > window.innerWidth ? 'portrait' : 'landscape' });
+      var orient = window.innerHeight > window.innerWidth ? 'portrait' : 'landscape';
+      if (state.isHost) state.orients['p' + side] = orient;
+      else send({ t: 'orient', o: orient });
     } else {
       show('#pad');
       startPad(side);
@@ -589,6 +614,7 @@
     state.renderer = Pong.makeRenderer(canvas);
     state.renderer.resize();
     state.mySide = side;
+    document.body.dataset.shared = side === 0 ? '1' : '0';
     $('#n1').textContent = 'P1';
     $('#n2').textContent = 'P2';
     document.body.dataset.table = window.innerHeight > window.innerWidth ? 'portrait' : 'landscape';
@@ -633,7 +659,7 @@
   var pad = { pos: 0.5, target: 0.5, zero: null, axis: 'gamma', range: 30, flip: 1, lastSent: 0, listening: false, hasData: false };
 
   function tableOrientFor(side) {
-    var o = state.orients['p' + side];
+    var o = state.orients.p0 || state.orients['p' + side];
     if (o === 'portrait' || o === 'landscape') return o;
     return window.innerHeight > window.innerWidth ? 'portrait' : 'landscape';
   }
@@ -782,6 +808,17 @@
   }
 
   function bind() {
+    document.querySelectorAll('.setup-opt').forEach(function (b) {
+      b.addEventListener('click', guard(function () {
+        state.mode = b.dataset.mode === '4' ? 4 : 3;
+        document.querySelectorAll('.setup-opt').forEach(function (x) {
+          var on = x === b;
+          x.classList.toggle('is-on', on);
+          x.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      }));
+    });
+
     $('#createBtn').addEventListener('click', guard(function () {
       try { Pong.audio.unlock(); } catch (e) {}
       createParty();

@@ -8,17 +8,19 @@ A real-time duel over the internet with no game server of ours: the party leader
 
 ## ⚡ Quick Start
 
-Open the live page on the device that will be the table, press **Create party**, and read out the four-letter code. Then, on the other three devices, press **Join party** and type the code.
+Pick the setup on the home screen, press **Create party**, and read out the four-letter code. Then, on the other devices, press **Join party** and type the code.
 
-1. **One device per job.** Every device picks one of four slots: Player 1 table, Player 1 paddle, Player 2 table, Player 2 paddle.
-2. **The party manager presses Play** once all four slots are filled.
-3. **Hold the paddle phone like a paddle** and press **Centre paddle** with it in a comfortable position. Tilt to swing.
-4. First to **7** wins.
+1. **Three devices** (the usual case): one shared table, one paddle each. **Four devices**: a table each, so both players see the court the right way up on their own screen.
+2. **One device per slot.** Every device picks one of the slots: in a three-device party that is the shared table, Player 1 paddle, Player 2 paddle.
+3. **The party manager presses Play** once every slot is filled.
+4. **Hold the paddle phone like a paddle** and press **Centre paddle** with it in a comfortable position. Tilt to swing.
+5. First to **7** wins.
 
 ## 🧭 What It Does
 
 - **Parties.** Creating a party opens a room with a short code; joining takes the code. Up to four devices share a party, one per slot.
-- **Two kinds of device.** A *table* device draws the court, both paddles and the scoreboard, oriented for its own player: your paddle is always at the bottom, your opponent at the top, whichever side you are. A *paddle* device becomes the controller.
+- **Three devices or four.** A three-device party is one shared table plus a paddle in each player's hand: the table draws both paddles and both scores, portrait, and the court never flips because one screen is serving both players. A four-device party gives each player their own table, oriented so your own paddle is always at the bottom.
+- **Two kinds of device.** A *table* device draws the court, both paddles and the scoreboard. A *paddle* device becomes the controller.
 - **Motion control.** Tilting the phone moves your paddle. There is a **Centre paddle** button because every grip is different, and a **Flip** button in case your phone's axes feel backwards.
 - **The match.** Ball speed climbs with every rally, spin comes from where you hit the ball and how fast the paddle was moving, and the score sits in the corner of each table device.
 - **No accounts, no server.** The party leader's browser runs the simulation at 60 frames a second and broadcasts the state about 30 times a second to the other devices.

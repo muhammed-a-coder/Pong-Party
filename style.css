@@ -376,3 +376,42 @@ body[data-table="landscape"] .pad-grab{width:88px; height:min(70vh,280px)}
   color:var(--ink); opacity:.85; line-height:1.5;
 }
 .relay-retry{color:var(--ink); text-decoration:underline}
+
+/* ---------- party setup picker (home) ---------- */
+.setup{display:grid; grid-template-columns:1fr 1fr; gap:8px; width:100%; margin:2px 0 6px}
+.setup-opt{
+  display:flex; flex-direction:column; gap:4px; align-items:flex-start;
+  padding:11px 12px; border-radius:5px;
+  border:1px solid rgba(233,246,244,.14);
+  background:rgba(233,246,244,.02);
+  color:var(--ink); cursor:pointer; appearance:none; text-align:left;
+  transition:border-color .18s, background .18s;
+}
+.setup-opt .setup-name{
+  font-family:var(--display); font-weight:700; font-size:10.5px; letter-spacing:.14em;
+  text-transform:uppercase; color:var(--dim);
+}
+.setup-opt .setup-sub{
+  font-family:var(--mono); font-size:9px; letter-spacing:.08em; color:var(--dim); opacity:.7;
+}
+.setup-opt.is-on{border-color:rgba(56,242,200,.45); background:rgba(56,242,200,.07)}
+.setup-opt.is-on .setup-name{color:var(--p1)}
+.setup-opt:focus-visible{outline:2px solid var(--amber); outline-offset:2px}
+
+/* ---------- three-device lobby: the shared table takes the full width ---------- */
+.roles.mode-3 .role[data-job="screen"]{grid-column:1 / -1}
+.role[data-player="0"]{--accent:var(--amber)}
+
+/* ---------- shared table in portrait: a score at each end of the court ---------- */
+body[data-shared="1"][data-table="portrait"] .hud{align-items:stretch; padding:0}
+body[data-shared="1"][data-table="portrait"] .hud-side{
+  position:absolute; top:50%; transform:translateY(-50%);
+  flex-direction:column; align-items:flex-start; gap:2px;
+}
+body[data-shared="1"][data-table="portrait"] .hud-p1{left:12px}
+body[data-shared="1"][data-table="portrait"] .hud-p2{right:12px; align-items:flex-end; text-align:right}
+
+@media (min-width:720px){
+  .roles.mode-3{grid-template-columns:repeat(3,1fr)}
+  .roles.mode-3 .role[data-job="screen"]{grid-column:auto}
+}
