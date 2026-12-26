@@ -77,12 +77,14 @@
   ];
 
   var NET = {
-    client: null,
     myId: Math.random().toString(36).slice(2, 8),
     devices: {},
     sweep: null,
     beat: null,
-    relayIdx: 0,
+    clients: [],
+    seen: {},
+    ready: false,
+    starting: false,
     tries: 0,
     busy: false,
     joinedAt: 0,
@@ -124,101 +126,108 @@
     });
   }
 
-  /* ---- connect, and keep trying ---- */
+  /* ---- connect to every relay, so a party can never split across two ---- */
 
   function startRelay() {
-    if (NET.busy) return;
-    NET.busy = true;
-    attemptRelay();
-  }
-
-  function attemptRelay() {
-    NET.tries++;
-    relayState('warn', NET.tries === 1 ? 'Opening the relay…' : 'Retrying the relay…', true);
+    if (NET.starting) return;
+    NET.starting = true;
+    relayState('warn', 'Opening the relay…', true);
 
     ensureMqtt().then(function (lib) {
-      var settled = false;
-      var clients = [];
-
-      RELAYS.forEach(function (url) {
-        var client;
-        try {
-          client = lib.connect(url, {
-            clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 10000),
-            clean: true,
-            reconnectPeriod: 0,
-            connectTimeout: 6000,
-            keepalive: 30
-          });
-        } catch (e) { return; }
-        clients.push(client);
-
-        client.on('connect', function () {
-          if (settled) { try { client.end(true); } catch (e) {} return; }
-          settled = true;
-          clients.forEach(function (other) {
-            if (other !== client) { try { other.end(true); } catch (e) {} }
-          });
-          NET.tries = 0;
-          onRelayOpen(client);
-        });
-        client.on('error', function () { try { client.end(true); } catch (e) {} });
-      });
-
+      RELAYS.forEach(function (url) { openRelay(lib, url); });
       setTimeout(function () {
-        if (settled) return;
-        settled = true;
-        clients.forEach(function (other) { try { other.end(true); } catch (e) {} });
-        relayFailed();
+        if (!NET.clients.length) {
+          NET.starting = false;
+          relayFailed();
+        }
       }, 9000);
     }).catch(function () {
+      NET.starting = false;
       relayState('bad', 'The game library could not load. Check the connection.', true);
-      NET.busy = false;
     });
   }
 
-  function relayFailed() {
-    NET.relayIdx++;
-    NET.busy = false;
-    relayState('bad', 'No relay answered. Retrying automatically…', true);
-    setTimeout(startRelay, 2500);
-  }
+  function openRelay(lib, url) {
+    var client;
+    try {
+      client = lib.connect(url, {
+        clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 100000),
+        clean: true,
+        reconnectPeriod: 3000,
+        connectTimeout: 6000,
+        keepalive: 30
+      });
+    } catch (e) { return; }
 
-  function onRelayOpen(client) {
-    NET.client = client;
-    NET.busy = false;
-    NET.sawLobby = false;
+    client.on('connect', function () {
+      client.subscribe(topic(state.isHost ? 'to' : 'from'), function () {
+        if (NET.clients.indexOf(client) === -1) NET.clients.push(client);
+        NET.tries = 0;
+        relayReady();
+      });
+    });
 
     client.on('message', function (t, payload) {
       if (t !== topic(state.isHost ? 'to' : 'from')) return;
       var msg = null;
       try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+      // the same message arrives on both relays: take it once
+      if (msg.mid) {
+        if (NET.seen[msg.mid]) return;
+        NET.seen[msg.mid] = Date.now();
+      }
       if (state.isHost) onHostMessage(msg);
       else onClientMessage(msg);
     });
 
-    client.subscribe(topic(state.isHost ? 'to' : 'from'), function () {
-      relayState('ok', state.isHost ? 'Party open. Waiting for devices.' : 'Connected. Waiting for the party…', false);
-      if (state.isHost) {
-        broadcastLobby();
-        clearInterval(NET.beat);
-        NET.beat = setInterval(function () { if (state.phase !== 'play') broadcastLobby(); }, 3000);
-      } else {
-        publish({ t: 'hello', from: NET.myId }, 'to');
-        clearInterval(NET.beat);
-        NET.beat = setInterval(function () { publish({ t: 'hello', from: NET.myId }, 'to'); }, 3000);
-        NET.joinedAt = Date.now();
-        setTimeout(function () {
-          if (!NET.sawLobby) relayState('bad', 'No party answers to that code. Check it and try again.', true);
-        }, 8000);
+    client.on('close', function () {
+      var i = NET.clients.indexOf(client);
+      if (i > -1) NET.clients.splice(i, 1);
+      if (!NET.clients.length && NET.ready) {
+        NET.ready = false;
+        relayState('bad', 'Lost the relay. Reconnecting…', true);
+        setTimeout(startRelay, 1500);
       }
-      updatePlayButton();
     });
+
+    client.on('error', function () {});
   }
 
+  function relayReady() {
+    if (NET.ready) return;
+    NET.ready = true;
+    NET.starting = false;
+    relayState('ok', state.isHost ? 'Party open. Waiting for devices.' : 'Connected. Waiting for the party…', false);
+    updatePlayButton();
+
+    clearInterval(NET.beat);
+    if (state.isHost) {
+      broadcastLobby();
+      NET.beat = setInterval(function () { if (state.phase !== 'play') broadcastLobby(); }, 3000);
+    } else {
+      publish({ t: 'hello', from: NET.myId }, 'to');
+      NET.beat = setInterval(function () { publish({ t: 'hello', from: NET.myId }, 'to'); }, 3000);
+      NET.joinedAt = Date.now();
+      setTimeout(function () {
+        if (!NET.sawLobby) relayState('bad', 'No party answers to that code. Check it and try again.', true);
+      }, 8000);
+    }
+  }
+
+  function relayFailed() {
+    relayState('bad', 'No relay answered. Retrying automatically…', true);
+    setTimeout(function () { NET.starting = false; startRelay(); }, 2500);
+  }
+
+  var seq = 0;
   function publish(msg, suffix) {
-    if (!NET.client || !NET.client.connected) return;
-    try { NET.client.publish(topic(suffix || 'to'), JSON.stringify(msg)); } catch (e) {}
+    if (!NET.clients.length) return;
+    msg.mid = NET.myId + '-' + (++seq);
+    var body = JSON.stringify(msg);
+    NET.clients.forEach(function (c) {
+      if (!c.connected) return;
+      try { c.publish(topic(suffix || 'to'), body); } catch (e) {}
+    });
   }
 
   function send(msg) {
@@ -327,7 +336,7 @@
       state.orients = msg.orients || state.orients;
       renderRoles();
       updatePlayButton();
-      if (NET.client) relayState('ok', 'Connected to the party.', false);
+      relayState('ok', 'Connected to the party.', false);
       if (msg.phase === 'play' && state.phase !== 'play') enterPlay();
       if (msg.phase === 'over' && state.phase !== 'over') state.phase = 'over';
     } else if (msg.t === 'sync') {
@@ -345,7 +354,7 @@
     });
     renderRoles();
     updatePlayButton();
-    if (NET.client) {
+    if (NET.clients.length) {
       relayState('ok', countLine() + (state.phase === 'play' ? '' : ' · waiting for the rest'), false);
     }
   }
@@ -428,7 +437,7 @@
     if (state.isHost) {
       btn.hidden = false;
       var n = filledCount();
-      var online = !!(NET.client && NET.client.connected);
+      var online = NET.clients.length > 0;
       btn.disabled = n < 4 || !online;
       $('#lobbyHint').textContent = !online
         ? 'The party needs the relay before it can start.'
@@ -447,7 +456,7 @@
 
   function startMatch() {
     if (!state.isHost || filledCount() < 4) return;
-    if (!NET.client || !NET.client.connected) { toast('Still connecting to the relay'); return; }
+    if (!NET.clients.length) { toast('Still connecting to the relay'); return; }
     state.game.reset();
     state.phase = 'play';
     broadcastLobby();
@@ -672,9 +681,10 @@
     }));
 
     $('#relayRetry').addEventListener('click', guard(function () {
-      if (NET.client) { try { NET.client.end(true); } catch (e) {} NET.client = null; }
-      NET.busy = false;
-      NET.relayIdx++;
+      NET.clients.forEach(function (c) { try { c.end(true); } catch (e) {} });
+      NET.clients = [];
+      NET.ready = false;
+      NET.starting = false;
       startRelay();
     }));
 
@@ -715,7 +725,7 @@
     });
 
     $('#leaveBtn').addEventListener('click', function () {
-      if (NET.client) { try { NET.client.end(true); } catch (e) {} }
+      NET.clients.forEach(function (c) { try { c.end(true); } catch (e) {} });
       location.reload();
     });
 
