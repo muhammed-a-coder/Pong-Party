@@ -2,7 +2,7 @@
 
 **Two players, four devices, one table.** Your phone is the paddle. Another device is the table. Play from two different rooms.
 
-A real-time duel over the internet with no game server of ours: the party leader's device runs the match and the rest of the party rides on WebRTC data channels.
+A real-time duel over the internet with no game server of ours: the party leader's device runs the match and the rest of the party follows over a public MQTT relay.
 
 ---
 
@@ -26,7 +26,7 @@ Open the live page on the device that will be the table, press **Create party**,
 ## 🛠️ Built With
 
 - Plain HTML, CSS and JavaScript. Canvas for the court, WebAudio for the blips, no framework.
-- [PeerJS](https://peerjs.com/) for WebRTC: the free public PeerJS broker handles the handshake, then the game data travels directly between devices.
+- [MQTT.js](https://github.com/mqttjs/MQTT.js) over WebSocket to a free public MQTT broker, which relays the party traffic.
 - Google Fonts: Chakra Petch and IBM Plex Mono.
 - Hosted on GitHub Pages.
 
@@ -36,14 +36,15 @@ Open the live page on the device that will be the table, press **Create party**,
 
 GitHub Pages is static, so it cannot relay anything. This project does not pretend otherwise:
 
-- **The party leader is the host.** Their browser opens a PeerJS peer with an id derived from the party code, and every other device connects to it. The host runs the physics and broadcasts snapshots.
-- **The signalling goes through the free public PeerJS broker** (`0.peerjs.com`). It is best-effort, shared by everyone using PeerJS, and could be slow or unavailable at any time. If it is down, parties cannot form.
-- **The game data is peer to peer.** Once connected, the broker is out of the loop.
-- **NAT traversal uses public STUN servers and a free TURN relay** (Open Relay). Some networks, especially locked-down corporate or mobile carrier NATs, will still refuse a direct connection. TURN is a free shared relay and may be rate limited.
+- **The party leader is the host.** Their browser runs the physics and broadcasts snapshots about 30 times a second. Every other device only renders.
+- **The relay is a public MQTT broker over WebSocket** (`wss://broker.emqx.io:8084/mqtt`, no account, no key). Each party gets two topics: devices publish to `/to`, the host broadcasts on `/from`.
+- **It is a shared public broker**, so it is best-effort: it can be slow, rate limited or briefly down, and the party stops if it does. There is no uptime promise anywhere in this chain.
+- **The party code is the only secret.** Anyone who guesses it could subscribe to the topics. Four characters is fine for a game between friends, not for anything private.
 - **The host is a single point of failure.** If the party leader closes the tab, the match ends.
-- **No matchmaking, no persistence.** Parties exist only while the host's tab is open, and nothing is stored anywhere.
+- **Expect tens of milliseconds of extra lag** on paddle movement compared with a local game, because every input crosses the broker twice.
+- **No matchmaking, no persistence.** Nothing is stored, and parties exist only while the host's tab is open.
 
-If you want this to be dependable rather than a demo, the next step is a small always-on relay of your own (a WebSocket server on Fly.io, Railway or a VPS), not more client code.
+If you want this dependable rather than a demo, the fix is your own small relay (a WebSocket server on Fly.io, Railway or a VPS) plus a real presence model, not more client code.
 
 ### Motion control
 

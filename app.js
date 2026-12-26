@@ -12,26 +12,11 @@
     { id: 'p2p', player: 2, job: 'paddle', label: 'Player 2', jobLabel: 'Paddle' }
   ];
   var CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  var BROKER = { host: '0.peerjs.com', port: 443, secure: true, path: '/' };
-  var ICE = {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:global.stun.twilio.com:3478' },
-      {
-        urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443'],
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      }
-    ]
-  };
-
   var state = {
     code: '',
     isHost: false,
     peer: null,
-    conns: [],          // host: [{conn, role}]
     myRole: null,
-    myConn: null,       // client: connection to host
     slots: {},          // roleId -> 'host' | connId
     orients: { p1: null, p2: null },
     phase: 'home',
@@ -79,190 +64,215 @@
   function sideOf(id) { return id && id.charAt(1) === '2' ? 2 : 1; }
   function jobOf(id) { return id && id.charAt(2) === 's' ? 'screen' : 'paddle'; }
 
-  /* ---------------- networking ---------------- */
+  /* ---------------- transport ----------------
+     A public MQTT broker over WebSocket is the relay. Two topics per
+     party: devices publish to /to, the host broadcasts on /from.
+     Nothing is stored: the party exists while the host tab is open.
+     ------------------------------------------------- */
 
-  function peerOptions() {
-    return { debug: 1, config: ICE, host: BROKER.host, port: BROKER.port, secure: BROKER.secure, path: BROKER.path };
+  var NET = {
+    client: null,
+    myId: Math.random().toString(36).slice(2, 8),
+    devices: {},          // host: id -> {role, seen}
+    sweep: null
+  };
+
+  function topic(suffix) { return 'pparty/' + state.code + '/' + suffix; }
+
+  function connectBroker() {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var c = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+        clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 1000),
+        clean: true,
+        reconnectPeriod: 2000,
+        connectTimeout: 8000,
+        keepalive: 30
+      });
+      c.on('connect', function () {
+        if (settled) return;
+        settled = true;
+        resolve(c);
+      });
+      c.on('error', function (err) {
+        if (settled) return;
+        settled = true;
+        try { c.end(true); } catch (e) {}
+        reject(err);
+      });
+      setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(new Error('broker timeout'));
+      }, 9000);
+    });
   }
 
-  function createParty(attempt) {
-    attempt = attempt || 0;
-    var code = newCode();
-    var peer = new Peer('pparty-' + code, peerOptions());
+  function publish(msg, suffix) {
+    if (!NET.client || !NET.client.connected) return;
+    try { NET.client.publish(topic(suffix || 'to'), JSON.stringify(msg)); } catch (e) {}
+  }
 
-    peer.on('open', function () {
-      state.peer = peer;
-      state.isHost = true;
-      state.code = code;
+  function send(msg) {
+    if (state.isHost) return;
+    msg.from = NET.myId;
+    publish(msg, 'to');
+  }
+
+  function toClients(msg) {
+    if (!state.isHost) return;
+    publish(msg, 'from');
+  }
+
+  function setNet(kind, text) {
+    var d = $('#netDot');
+    if (!d) return;
+    d.className = 'dot ' + kind;
+    $('#netText').textContent = text;
+  }
+
+  /* ---------------- host ---------------- */
+
+  function createParty() {
+    state.isHost = true;
+    state.code = newCode();
+    $('#codeOut').textContent = state.code;
+    setNet('warn', 'opening party');
+
+    connectBroker().then(function (c) {
+      NET.client = c;
       state.slots = {};
-      state.conns = [];
-      $('#codeOut').textContent = code;
-      setNet('on', 'party open');
-      show('#lobby');
-      renderRoles();
-      peer.on('connection', onIncoming);
-    });
-
-    peer.on('error', function (err) {
-      if (err && err.type === 'unavailable-id' && attempt < 4) {
-        try { peer.destroy(); } catch (e) {}
-        createParty(attempt + 1);
-        return;
-      }
+      NET.devices = {};
+      c.on('message', function (t, payload) {
+        if (t !== topic('to')) return;
+        var msg = null;
+        try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+        onHostMessage(msg);
+      });
+      c.subscribe(topic('to'), function () {
+        setNet('on', 'party open');
+        show('#lobby');
+        renderRoles();
+        updatePlayButton();
+      });
+      NET.sweep = setInterval(sweepDevices, 3000);
+    }).catch(function () {
       setNet('off', 'party failed');
-      toast('Could not open a party. Check the connection and try again.');
+      toast('Could not reach the relay. Try again in a moment.');
       show('#home');
     });
   }
 
-  function onIncoming(conn) {
-    conn.on('open', function () {
-      state.conns.push({ conn: conn, role: null, id: conn.peer });
-      setNet('on', state.conns.length + 1 + ' device' + (state.conns.length ? 's' : '') + ' in');
+  function onHostMessage(msg) {
+    if (!msg || !msg.from) return;
+    var dev = NET.devices[msg.from];
+
+    if (msg.t === 'hello') {
+      if (!dev) NET.devices[msg.from] = { role: null, seen: Date.now() };
+      else dev.seen = Date.now();
       broadcastLobby();
-    });
-    conn.on('data', function (msg) { onMessage(msg, conn); });
-    conn.on('close', function () {
-      var i = state.conns.findIndex(function (c) { return c.conn === conn; });
-      if (i > -1) {
-        var r = state.conns[i].role;
-        if (r) delete state.slots[r];
-        state.conns.splice(i, 1);
+      return;
+    }
+    if (!dev) return;
+    dev.seen = Date.now();
+
+    if (msg.t === 'role') {
+      if (dev.role) delete state.slots[dev.role];
+      if (msg.role && !state.slots[msg.role]) {
+        dev.role = msg.role;
+        state.slots[msg.role] = msg.from;
       }
-      setNet(state.conns.length ? 'on' : 'warn', state.conns.length ? state.conns.length + 1 + ' devices in' : 'waiting for devices');
       broadcastLobby();
-      if (state.phase === 'play') toast('A device dropped out');
-    });
-    conn.on('error', function () {});
+    } else if (msg.t === 'paddle') {
+      if (!dev.role || jobOf(dev.role) !== 'paddle' || !state.game) return;
+      state.game.setTarget(sideOf(dev.role) === 2 ? 1 : 0, msg.y);
+    } else if (msg.t === 'orient') {
+      if (dev.role && jobOf(dev.role) === 'screen') {
+        state.orients['p' + sideOf(dev.role)] = msg.o;
+        broadcastSync(true);
+      }
+    } else if (msg.t === 'rematch') {
+      startMatch();
+    }
   }
 
+  function sweepDevices() {
+    if (!state.isHost) return;
+    var now = Date.now(), changed = false;
+    Object.keys(NET.devices).forEach(function (id) {
+      if (now - NET.devices[id].seen > 10000) {
+        var r = NET.devices[id].role;
+        if (r && state.slots[r] === id) delete state.slots[r];
+        delete NET.devices[id];
+        changed = true;
+      }
+    });
+    if (changed) {
+      broadcastLobby();
+      setNet('warn', Object.keys(NET.devices).length ? countLine() : 'waiting for devices');
+    }
+  }
+
+  function countLine() {
+    var n = Object.keys(NET.devices).length + 1;
+    return n + (n === 1 ? ' device' : ' devices') + ' in';
+  }
+
+  /* ---------------- client ---------------- */
+
   function joinParty(code) {
-    var peer = new Peer(peerOptions());
     state.isHost = false;
     state.code = code;
     $('#codeOut').textContent = code;
     setNet('warn', 'connecting');
 
-    peer.on('open', function () {
-      state.peer = peer;
-      var conn = peer.connect('pparty-' + code, { reliable: true });
-      state.myConn = conn;
-
-      var failTimer = setTimeout(function () {
-        if (!conn.open) {
-          setNet('off', 'no party');
-          toast('No party answers to that code.');
-          show('#home');
-        }
-      }, 12000);
-
-      conn.on('open', function () {
-        clearTimeout(failTimer);
+    connectBroker().then(function (c) {
+      NET.client = c;
+      c.on('message', function (t, payload) {
+        if (t !== topic('from')) return;
+        var msg = null;
+        try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+        onClientMessage(msg);
+      });
+      c.subscribe(topic('from'), function () {
         setNet('on', 'connected');
         show('#lobby');
         renderRoles();
-        send({ t: 'hello' });
+        publish({ t: 'hello', from: NET.myId }, 'to');
+        setInterval(function () { publish({ t: 'hello', from: NET.myId }, 'to'); }, 3000);
       });
-      conn.on('data', onMessage);
-      conn.on('close', function () {
-        setNet('off', 'disconnected');
-        toast('The party closed.');
-        setTimeout(function () { location.reload(); }, 1200);
-      });
-      conn.on('error', function () {
-        clearTimeout(failTimer);
-        setNet('off', 'connection failed');
-        toast('Could not reach that party.');
-      });
-    });
-
-    peer.on('error', function (err) {
+    }).catch(function () {
       setNet('off', 'connection failed');
-      if (err && err.type === 'peer-unavailable') toast('No party answers to that code.');
-      else toast('Could not connect. Try again.');
+      toast('Could not reach the relay. Try again in a moment.');
       show('#home');
     });
   }
 
-  function send(msg) {
-    if (state.isHost) return;
-    if (state.myConn && state.myConn.open) {
-      try { state.myConn.send(msg); } catch (e) {}
-    }
-  }
-
-  function toClients(msg, except) {
-    state.conns.forEach(function (c) {
-      if (c.conn === except) return;
-      if (c.conn.open) { try { c.conn.send(msg); } catch (e) {} }
-    });
-  }
-
-  function setNet(kind, text) {
-    var d = $('#netDot');
-    d.className = 'dot ' + kind;
-    $('#netText').textContent = text;
-  }
-
-  /* ---------------- protocol ---------------- */
-
-  function onMessage(msg, conn) {
+  function onClientMessage(msg) {
     if (!msg || !msg.t) return;
-
-    if (state.isHost) {
-      if (msg.t === 'hello') {
-        broadcastLobby();
-      } else if (msg.t === 'role') {
-        var entry = state.conns.find(function (c) { return c.conn === conn; });
-        if (!entry) return;
-        if (entry.role) delete state.slots[entry.role];
-        if (msg.role && !state.slots[msg.role]) {
-          entry.role = msg.role;
-          state.slots[msg.role] = conn.peer;
-        }
-        broadcastLobby();
-      } else if (msg.t === 'paddle') {
-        var e2 = state.conns.find(function (c) { return c.conn === conn; });
-        if (!e2 || !e2.role || jobOf(e2.role) !== 'paddle') return;
-        if (state.game) state.game.setTarget(sideOf(e2.role) === 2 ? 1 : 0, msg.y);
-      } else if (msg.t === 'orient') {
-        var e3 = state.conns.find(function (c) { return c.conn === conn; });
-        if (e3 && e3.role && jobOf(e3.role) === 'screen') {
-          state.orients['p' + sideOf(e3.role)] = msg.o;
-          broadcastSync(true);
-        }
-      } else if (msg.t === 'rematch') {
-        startMatch();
-      }
-      return;
-    }
-
-    // client side
     if (msg.t === 'lobby') {
       state.slots = msg.slots || {};
       state.orients = msg.orients || state.orients;
       renderRoles();
       updatePlayButton();
       if (msg.phase === 'play' && state.phase !== 'play') enterPlay();
-      if (msg.phase === 'over' && state.phase !== 'over') { state.phase = 'over'; }
+      if (msg.phase === 'over' && state.phase !== 'over') state.phase = 'over';
     } else if (msg.t === 'sync') {
       onSync(msg);
-    } else if (msg.t === 'closed') {
-      toast('The party closed.');
     }
   }
 
   function broadcastLobby() {
     if (!state.isHost) return;
-    var payload = {
+    toClients({
       t: 'lobby',
       slots: state.slots,
       orients: state.orients,
       phase: state.phase === 'play' || state.phase === 'over' ? state.phase : 'lobby'
-    };
-    toClients(payload);
+    });
     renderRoles();
     updatePlayButton();
+    setNet('on', countLine());
   }
 
   function broadcastSync(force) {
@@ -314,7 +324,8 @@
   function pickRole(id) {
     var previous = state.myRole;
     if (previous === id) return;
-    if (state.slots[id] && state.slots[id] !== (state.isHost ? 'host' : state.peer.id)) {
+    var owner = state.isHost ? 'host' : NET.myId;
+    if (state.slots[id] && state.slots[id] !== owner) {
       toast('Another device has that slot');
       return;
     }
@@ -607,7 +618,7 @@
     });
 
     $('#leaveBtn').addEventListener('click', function () {
-      if (state.peer) { try { state.peer.destroy(); } catch (e) {} }
+      if (NET.client) { try { NET.client.end(true); } catch (e) {} }
       location.reload();
     });
 
