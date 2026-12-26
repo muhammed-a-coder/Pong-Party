@@ -133,51 +133,44 @@
   }
 
   function attemptRelay() {
-    var url = RELAYS[NET.relayIdx % RELAYS.length];
     NET.tries++;
-    relayState('warn', NET.tries === 1
-      ? 'Opening the relay…'
-      : 'Relay ' + (NET.relayIdx % RELAYS.length + 1) + ' did not answer. Trying again…', true);
+    relayState('warn', NET.tries === 1 ? 'Opening the relay…' : 'Retrying the relay…', true);
 
     ensureMqtt().then(function (lib) {
-      var client;
-      try {
-        client = lib.connect(url, {
-          clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 1000),
-          clean: true,
-          reconnectPeriod: 0,
-          connectTimeout: 7000,
-          keepalive: 30
-        });
-      } catch (e) { relayFailed(); return; }
-
       var settled = false;
-      var timer = setTimeout(function () { if (!settled) { settled = true; try { client.end(true); } catch (e) {} relayFailed(); } }, 8500);
+      var clients = [];
 
-      client.on('connect', function () {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        NET.tries = 0;
-        onRelayOpen(client);
+      RELAYS.forEach(function (url) {
+        var client;
+        try {
+          client = lib.connect(url, {
+            clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 10000),
+            clean: true,
+            reconnectPeriod: 0,
+            connectTimeout: 6000,
+            keepalive: 30
+          });
+        } catch (e) { return; }
+        clients.push(client);
+
+        client.on('connect', function () {
+          if (settled) { try { client.end(true); } catch (e) {} return; }
+          settled = true;
+          clients.forEach(function (other) {
+            if (other !== client) { try { other.end(true); } catch (e) {} }
+          });
+          NET.tries = 0;
+          onRelayOpen(client);
+        });
+        client.on('error', function () { try { client.end(true); } catch (e) {} });
       });
-      client.on('error', function () {
+
+      setTimeout(function () {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        try { client.end(true); } catch (e) {}
+        clients.forEach(function (other) { try { other.end(true); } catch (e) {} });
         relayFailed();
-      });
-      client.on('close', function () {
-        if (!settled) return;
-        // dropped after we were open
-        if (NET.client === client) {
-          NET.client = null;
-          NET.busy = false;
-          relayState('bad', 'Lost the relay. Reconnecting…', true);
-          setTimeout(startRelay, 1500);
-        }
-      });
+      }, 9000);
     }).catch(function () {
       relayState('bad', 'The game library could not load. Check the connection.', true);
       NET.busy = false;
@@ -187,7 +180,7 @@
   function relayFailed() {
     NET.relayIdx++;
     NET.busy = false;
-    relayState('bad', 'Cannot reach the relay. Retrying automatically…', true);
+    relayState('bad', 'No relay answered. Retrying automatically…', true);
     setTimeout(startRelay, 2500);
   }
 
