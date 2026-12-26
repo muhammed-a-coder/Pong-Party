@@ -354,3 +354,25 @@ body[data-table="landscape"] .pad-grab{width:88px; height:min(70vh,280px)}
   .crt,.grain{animation:none}
   *{transition-duration:.01ms !important}
 }
+
+/* ---------- relay status ---------- */
+
+.relay{
+  display:flex; align-items:center; gap:9px;
+  margin-top:14px; padding:10px 12px;
+  border-radius:4px;
+  border:1px solid rgba(255,200,87,.35);
+  background:rgba(255,200,87,.07);
+}
+.relay.ok{border-color:rgba(56,242,200,.35); background:rgba(56,242,200,.06)}
+.relay.bad{border-color:rgba(255,79,163,.45); background:rgba(255,79,163,.09)}
+.relay-dot{width:7px;height:7px;border-radius:50%;background:var(--amber);box-shadow:0 0 8px var(--amber);flex:0 0 auto;animation:blip 1.4s ease-in-out infinite}
+.relay.ok .relay-dot{background:var(--p1); box-shadow:0 0 8px var(--p1); animation:none}
+.relay.bad .relay-dot{background:var(--p2); box-shadow:0 0 8px var(--p2); animation:none}
+@keyframes blip{0%,100%{opacity:.4}50%{opacity:1}}
+.relay-text{
+  margin:0; flex:1;
+  font-family:var(--mono); font-size:10px; letter-spacing:.14em; text-transform:uppercase;
+  color:var(--ink); opacity:.85; line-height:1.5;
+}
+.relay-retry{color:var(--ink); text-decoration:underline}

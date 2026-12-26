@@ -65,46 +65,161 @@
   function jobOf(id) { return id && id.charAt(2) === 's' ? 'screen' : 'paddle'; }
 
   /* ---------------- transport ----------------
-     A public MQTT broker over WebSocket is the relay. Two topics per
-     party: devices publish to /to, the host broadcasts on /from.
-     Nothing is stored: the party exists while the host tab is open.
+     A public MQTT broker over WebSocket is the relay: two topics per
+     party, devices publish to /to, the host broadcasts on /from.
+     The lobby never waits for it. The banner always says where we are.
      ------------------------------------------------- */
+
+  var RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  var MQTT_CDNS = [
+    'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js',
+    'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'
+  ];
 
   var NET = {
     client: null,
     myId: Math.random().toString(36).slice(2, 8),
-    devices: {},          // host: id -> {role, seen}
-    sweep: null
+    devices: {},
+    sweep: null,
+    beat: null,
+    relayIdx: 0,
+    tries: 0,
+    busy: false,
+    joinedAt: 0,
+    sawLobby: false
   };
 
   function topic(suffix) { return 'pparty/' + state.code + '/' + suffix; }
 
-  function connectBroker() {
+  /* ---- the banner ---- */
+
+  function relayState(kind, text, showRetry) {
+    var bar = $('#relayBar');
+    if (!bar) return;
+    bar.hidden = false;
+    bar.className = 'relay' + (kind === 'ok' ? ' ok' : kind === 'bad' ? ' bad' : '');
+    $('#relayText').textContent = text;
+    $('#relayRetry').hidden = !showRetry;
+    var d = $('#netDot');
+    if (d) d.className = 'dot ' + (kind === 'ok' ? 'on' : kind === 'bad' ? 'off' : 'warn');
+    var t = $('#netText');
+    if (t) t.textContent = kind === 'ok' ? (state.isHost ? 'party open' : 'connected') : kind === 'bad' ? 'offline' : 'connecting';
+  }
+
+  /* ---- load the mqtt client, with a second cdn as backup ---- */
+
+  function ensureMqtt() {
+    if (window.mqtt) return Promise.resolve(window.mqtt);
     return new Promise(function (resolve, reject) {
+      var i = 0;
+      function next() {
+        if (i >= MQTT_CDNS.length) { reject(new Error('mqtt unavailable')); return; }
+        var el = document.createElement('script');
+        el.src = MQTT_CDNS[i++];
+        el.onload = function () { window.mqtt ? resolve(window.mqtt) : next(); };
+        el.onerror = next;
+        document.head.appendChild(el);
+      }
+      next();
+    });
+  }
+
+  /* ---- connect, and keep trying ---- */
+
+  function startRelay() {
+    if (NET.busy) return;
+    NET.busy = true;
+    attemptRelay();
+  }
+
+  function attemptRelay() {
+    var url = RELAYS[NET.relayIdx % RELAYS.length];
+    NET.tries++;
+    relayState('warn', NET.tries === 1
+      ? 'Opening the relay…'
+      : 'Relay ' + (NET.relayIdx % RELAYS.length + 1) + ' did not answer. Trying again…', true);
+
+    ensureMqtt().then(function (lib) {
+      var client;
+      try {
+        client = lib.connect(url, {
+          clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 1000),
+          clean: true,
+          reconnectPeriod: 0,
+          connectTimeout: 7000,
+          keepalive: 30
+        });
+      } catch (e) { relayFailed(); return; }
+
       var settled = false;
-      var c = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
-        clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 1000),
-        clean: true,
-        reconnectPeriod: 2000,
-        connectTimeout: 8000,
-        keepalive: 30
-      });
-      c.on('connect', function () {
+      var timer = setTimeout(function () { if (!settled) { settled = true; try { client.end(true); } catch (e) {} relayFailed(); } }, 8500);
+
+      client.on('connect', function () {
         if (settled) return;
         settled = true;
-        resolve(c);
+        clearTimeout(timer);
+        NET.tries = 0;
+        onRelayOpen(client);
       });
-      c.on('error', function (err) {
+      client.on('error', function () {
         if (settled) return;
         settled = true;
-        try { c.end(true); } catch (e) {}
-        reject(err);
+        clearTimeout(timer);
+        try { client.end(true); } catch (e) {}
+        relayFailed();
       });
-      setTimeout(function () {
-        if (settled) return;
-        settled = true;
-        reject(new Error('broker timeout'));
-      }, 9000);
+      client.on('close', function () {
+        if (!settled) return;
+        // dropped after we were open
+        if (NET.client === client) {
+          NET.client = null;
+          NET.busy = false;
+          relayState('bad', 'Lost the relay. Reconnecting…', true);
+          setTimeout(startRelay, 1500);
+        }
+      });
+    }).catch(function () {
+      relayState('bad', 'The game library could not load. Check the connection.', true);
+      NET.busy = false;
+    });
+  }
+
+  function relayFailed() {
+    NET.relayIdx++;
+    NET.busy = false;
+    relayState('bad', 'Cannot reach the relay. Retrying automatically…', true);
+    setTimeout(startRelay, 2500);
+  }
+
+  function onRelayOpen(client) {
+    NET.client = client;
+    NET.busy = false;
+    NET.sawLobby = false;
+
+    client.on('message', function (t, payload) {
+      if (t !== topic(state.isHost ? 'to' : 'from')) return;
+      var msg = null;
+      try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
+      if (state.isHost) onHostMessage(msg);
+      else onClientMessage(msg);
+    });
+
+    client.subscribe(topic(state.isHost ? 'to' : 'from'), function () {
+      relayState('ok', state.isHost ? 'Party open. Waiting for devices.' : 'Connected. Waiting for the party…', false);
+      if (state.isHost) {
+        broadcastLobby();
+        clearInterval(NET.beat);
+        NET.beat = setInterval(function () { if (state.phase !== 'play') broadcastLobby(); }, 3000);
+      } else {
+        publish({ t: 'hello', from: NET.myId }, 'to');
+        clearInterval(NET.beat);
+        NET.beat = setInterval(function () { publish({ t: 'hello', from: NET.myId }, 'to'); }, 3000);
+        NET.joinedAt = Date.now();
+        setTimeout(function () {
+          if (!NET.sawLobby) relayState('bad', 'No party answers to that code. Check it and try again.', true);
+        }, 8000);
+      }
+      updatePlayButton();
     });
   }
 
@@ -124,43 +239,24 @@
     publish(msg, 'from');
   }
 
-  function setNet(kind, text) {
-    var d = $('#netDot');
-    if (!d) return;
-    d.className = 'dot ' + kind;
-    $('#netText').textContent = text;
-  }
+  function setNet(kind, text) { relayState(kind, text, false); }
 
   /* ---------------- host ---------------- */
 
   function createParty() {
     state.isHost = true;
     state.code = newCode();
+    state.slots = {};
+    NET.devices = {};
     $('#codeOut').textContent = state.code;
-    setNet('warn', 'opening party');
+    $('#joinForm').hidden = true;
 
-    connectBroker().then(function (c) {
-      NET.client = c;
-      state.slots = {};
-      NET.devices = {};
-      c.on('message', function (t, payload) {
-        if (t !== topic('to')) return;
-        var msg = null;
-        try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
-        onHostMessage(msg);
-      });
-      c.subscribe(topic('to'), function () {
-        setNet('on', 'party open');
-        show('#lobby');
-        renderRoles();
-        updatePlayButton();
-      });
-      NET.sweep = setInterval(sweepDevices, 3000);
-    }).catch(function () {
-      setNet('off', 'party failed');
-      toast('Could not reach the relay. Try again in a moment.');
-      show('#home');
-    });
+    // the lobby is up before any network call
+    show('#lobby');
+    renderRoles();
+    updatePlayButton();
+    relayState('warn', 'Opening the relay…', false);
+    startRelay();
   }
 
   function onHostMessage(msg) {
@@ -207,10 +303,7 @@
         changed = true;
       }
     });
-    if (changed) {
-      broadcastLobby();
-      setNet('warn', Object.keys(NET.devices).length ? countLine() : 'waiting for devices');
-    }
+    if (changed) broadcastLobby();
   }
 
   function countLine() {
@@ -224,37 +317,24 @@
     state.isHost = false;
     state.code = code;
     $('#codeOut').textContent = code;
-    setNet('warn', 'connecting');
+    $('#joinForm').hidden = true;
 
-    connectBroker().then(function (c) {
-      NET.client = c;
-      c.on('message', function (t, payload) {
-        if (t !== topic('from')) return;
-        var msg = null;
-        try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
-        onClientMessage(msg);
-      });
-      c.subscribe(topic('from'), function () {
-        setNet('on', 'connected');
-        show('#lobby');
-        renderRoles();
-        publish({ t: 'hello', from: NET.myId }, 'to');
-        setInterval(function () { publish({ t: 'hello', from: NET.myId }, 'to'); }, 3000);
-      });
-    }).catch(function () {
-      setNet('off', 'connection failed');
-      toast('Could not reach the relay. Try again in a moment.');
-      show('#home');
-    });
+    show('#lobby');
+    renderRoles();
+    updatePlayButton();
+    relayState('warn', 'Connecting…', false);
+    startRelay();
   }
 
   function onClientMessage(msg) {
     if (!msg || !msg.t) return;
     if (msg.t === 'lobby') {
+      NET.sawLobby = true;
       state.slots = msg.slots || {};
       state.orients = msg.orients || state.orients;
       renderRoles();
       updatePlayButton();
+      if (NET.client) relayState('ok', 'Connected to the party.', false);
       if (msg.phase === 'play' && state.phase !== 'play') enterPlay();
       if (msg.phase === 'over' && state.phase !== 'over') state.phase = 'over';
     } else if (msg.t === 'sync') {
@@ -272,7 +352,9 @@
     });
     renderRoles();
     updatePlayButton();
-    setNet('on', countLine());
+    if (NET.client) {
+      relayState('ok', countLine() + (state.phase === 'play' ? '' : ' · waiting for the rest'), false);
+    }
   }
 
   function broadcastSync(force) {
@@ -353,10 +435,13 @@
     if (state.isHost) {
       btn.hidden = false;
       var n = filledCount();
-      btn.disabled = n < 4;
-      $('#lobbyHint').textContent = n < 4
-        ? (4 - n) + ' slot' + (4 - n === 1 ? '' : 's') + ' still empty. Every device picks a job.'
-        : 'All four slots filled. Start the match when everyone is holding their phone.';
+      var online = !!(NET.client && NET.client.connected);
+      btn.disabled = n < 4 || !online;
+      $('#lobbyHint').textContent = !online
+        ? 'The party needs the relay before it can start.'
+        : n < 4
+          ? (4 - n) + ' slot' + (4 - n === 1 ? '' : 's') + ' still empty. Every device picks a job.'
+          : 'All four slots filled. Start the match when everyone is holding their phone.';
     } else {
       btn.hidden = true;
       $('#lobbyHint').textContent = state.myRole
@@ -369,6 +454,7 @@
 
   function startMatch() {
     if (!state.isHost || filledCount() < 4) return;
+    if (!NET.client || !NET.client.connected) { toast('Still connecting to the relay'); return; }
     state.game.reset();
     state.phase = 'play';
     broadcastLobby();
@@ -576,32 +662,49 @@
 
   /* ---------------- wiring ---------------- */
 
-  function bind() {
-    $('#createBtn').addEventListener('click', function () {
-      Pong.audio.unlock();
-      createParty(0);
-    });
+  function guard(fn) {
+    return function (e) {
+      try { fn(e); }
+      catch (err) {
+        console.error(err);
+        toast('Something broke: ' + (err && err.message ? err.message : 'unknown error'));
+      }
+    };
+  }
 
-    $('#joinToggle').addEventListener('click', function () {
+  function bind() {
+    $('#createBtn').addEventListener('click', guard(function () {
+      try { Pong.audio.unlock(); } catch (e) {}
+      createParty();
+    }));
+
+    $('#relayRetry').addEventListener('click', guard(function () {
+      if (NET.client) { try { NET.client.end(true); } catch (e) {} NET.client = null; }
+      NET.busy = false;
+      NET.relayIdx++;
+      startRelay();
+    }));
+
+    $('#joinToggle').addEventListener('click', guard(function () {
       var f = $('#joinForm');
       f.hidden = !f.hidden;
       if (!f.hidden) $('#codeInput').focus();
-    });
+    }));
 
-    $('#joinForm').addEventListener('submit', function (e) {
+    $('#joinForm').addEventListener('submit', guard(function (e) {
       e.preventDefault();
       var code = ($('#codeInput').value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (code.length !== 4) { toast('A party code is four characters'); return; }
-      Pong.audio.unlock();
+      try { Pong.audio.unlock(); } catch (err) {}
       joinParty(code);
-    });
+    }));
 
     $('#codeInput').addEventListener('input', function (e) {
       e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     });
 
-    $('#playBtn').addEventListener('click', startMatch);
-    $('#centreBtn').addEventListener('click', centrePad);
+    $('#playBtn').addEventListener('click', guard(startMatch));
+    $('#centreBtn').addEventListener('click', guard(centrePad));
 
     var flip = document.createElement('button');
     flip.type = 'button';

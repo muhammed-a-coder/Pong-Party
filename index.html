@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body data-view="home">
 
@@ -53,6 +53,12 @@
         <span id="netText">connecting</span>
       </div>
     </header>
+
+    <div class="relay" id="relayBar" hidden>
+      <span class="relay-dot" id="relayDot"></span>
+      <p class="relay-text" id="relayText">Opening the relay…</p>
+      <button class="link relay-retry" id="relayRetry" type="button" hidden>Retry now</button>
+    </div>
 
     <p class="lobby-lead">Pick this device's job. Four slots, one device each.</p>
     <div class="roles" id="roles"></div>
@@ -117,7 +123,7 @@
 <div class="toast" id="toast" hidden></div>
 
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
-<script src="game.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="game.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

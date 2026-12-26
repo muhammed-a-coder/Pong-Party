@@ -336,7 +336,7 @@
       if (ac) return ac;
       var Ctx = global.AudioContext || global.webkitAudioContext;
       if (!Ctx) return null;
-      ac = new Ctx();
+      try { ac = new Ctx(); } catch (e) { return null; }
       return ac;
     }
     function blip(freq, dur, type, gain) {
