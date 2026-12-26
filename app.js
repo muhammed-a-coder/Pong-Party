@@ -246,7 +246,8 @@
       link.sub = null;
       var i = NET.links.indexOf(link);
       if (i > -1) NET.links.splice(i, 1);
-      markStatus(cand.id, 'down', { err: 'connection closed' });
+      var prev = (NET.status[cand.id] || {}).err;
+      markStatus(cand.id, 'down', { err: prev && prev !== 'connection closed' ? prev : 'connection closed' });
       onLinkGone();
     });
     c.on('error', function (e) { markStatus(cand.id, link.connected ? 'up' : 'down', { err: (e && e.message) || 'error' }); });
@@ -416,7 +417,7 @@
   }
 
   function toClients(msg, retain) {
-    if (state.isHost) return;
+    if (!state.isHost) return;
     publish(msg, 'from', retain);
   }
 
