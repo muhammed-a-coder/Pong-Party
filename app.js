@@ -80,58 +80,51 @@
   function jobOf(id) { return id === 'tab' ? 'screen' : (id && id.charAt(2) === 's' ? 'screen' : 'paddle'); }
 
   /* ---------------- transport ----------------
-     A public MQTT broker over WebSocket is the relay: two topics per
-     party, devices publish to /to, the host broadcasts on /from.
-
-     The sockets open while the page is loading, long before anyone taps
-     Create, and stay open for the whole session. A party is therefore
-     online within one round trip of its code existing, and the library
-     that runs the socket is fetched after the first paint so a slow CDN
-     can never hold up the buttons.
+     Relays carry the party between devices. Every candidate is opened at
+     page load, in parallel, and the party goes live on the first one that
+     subscribes. Publishing goes out on all of them, so two devices that
+     can only reach different relays still hear each other.
      ------------------------------------------------- */
 
-  var RELAYS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  var CANDIDATES = [
+    { id: 'pn', kind: 'pubnub', label: 'PubNub ·443' },
+    { id: 'emqx', kind: 'mqtt', label: 'EMQX ·8084', url: 'wss://broker.emqx.io:8084/mqtt' },
+    { id: 'hive', kind: 'mqtt', label: 'HiveMQ ·8884', url: 'wss://broker.hivemq.com:8884/mqtt' },
+    { id: 'mosq', kind: 'mqtt', label: 'Mosquitto ·8081', url: 'wss://test.mosquitto.org:8081/mqtt' }
+  ];
   var MQTT_CDNS = [
     'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js',
     'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'
+  ];
+  var PUBNUB_CDNS = [
+    'https://cdn.pubnub.com/sdk/javascript/pubnub.7.6.1.min.js',
+    'https://cdn.pubnub.com/sdk/javascript/pubnub.8.2.9.min.js'
   ];
 
   var NET = {
     myId: Math.random().toString(36).slice(2, 8),
     devices: {},
     beat: null,
-    clients: [],
+    links: [],
     opened: {},
     seen: {},
-    lib: null,
-    ready: false,       // subscribed to this party's topic
-    armed: false,       // a party code exists and wants that subscription
+    ready: false,
+    armed: false,
     helloSent: false,
-    openMs: {},
+    status: {},
     joinedAt: 0,
     sawLobby: false
   };
 
-  /* real numbers for the report: every mark is ms since navigation start */
   var M = {
-    relayOpenMs: null,
-    libLoadedMs: null,
-    createTapMs: null,
-    codeOnScreenMs: null,
-    joinTapMs: null,
-    joinToHostMs: null,
-    partyOnlineMs: null,
-    playTapMs: null,
-    playToFrameMs: null,
-    playToFrameClientMs: null,
-    frameMark: null
+    relayOpenMs: null, libLoadedMs: null, createTapMs: null, codeOnScreenMs: null,
+    joinTapMs: null, joinToHostMs: null, partyOnlineMs: null, playTapMs: null,
+    playToFrameMs: null, playToFrameClientMs: null, frameMark: null
   };
 
   function nowMs() { return Math.round(performance.now()); }
-
   function topic(suffix) { return 'pparty/' + state.code + '/' + suffix; }
-
-  /* ---- the banner ---- */
+  function ch(t) { return String(t || 'idle').replace(/[^A-Za-z0-9_.:-]/g, '_'); }
 
   function relayState(kind, text, showRetry) {
     var bar = $('#relayBar');
@@ -144,22 +137,43 @@
     if (d) d.className = 'dot ' + (kind === 'ok' ? 'on' : kind === 'bad' ? 'off' : 'warn');
     var t = $('#netText');
     if (t) t.textContent = kind === 'ok' ? (state.isHost ? 'party open' : 'connected') : kind === 'bad' ? 'offline' : 'connecting';
+    paintLinks();
   }
 
-  /* ---- load the mqtt client, with a second cdn as backup ---- */
+  function paintLinks() {
+    var box = $('#linkList');
+    if (!box) return;
+    var html = '';
+    CANDIDATES.forEach(function (c) {
+      var s = NET.status[c.id] || { state: 'wait' };
+      var dot = s.state === 'up' ? 'on' : s.state === 'down' ? 'off' : 'warn';
+      var note = s.state === 'up' ? ('connected ' + s.ms + ' ms')
+        : s.state === 'down' ? ('failed · ' + (s.err || 'no answer')) : 'connecting…';
+      html += '<li class="link-row ' + s.state + '"><span class="link-dot ' + dot + '"></span>'
+        + '<span class="link-name">' + c.label + '</span>'
+        + '<span class="link-note">' + note + '</span></li>';
+    });
+    box.innerHTML = html;
+    box.hidden = !state.code;
+  }
 
-  function ensureMqtt() {
-    if (window.mqtt) return Promise.resolve(window.mqtt);
+  function markStatus(id, st, extra) {
+    var s = NET.status[id] || {};
+    s.state = st;
+    if (extra && extra.ms !== undefined) s.ms = extra.ms;
+    if (extra && extra.err !== undefined) s.err = extra.err;
+    NET.status[id] = s;
+    paintLinks();
+  }
+
+  function loadScript(urls) {
     return new Promise(function (resolve, reject) {
       var i = 0;
       function next() {
-        if (i >= MQTT_CDNS.length) { reject(new Error('mqtt unavailable')); return; }
+        if (i >= urls.length) { reject(new Error('unavailable')); return; }
         var el = document.createElement('script');
-        el.src = MQTT_CDNS[i++];
-        el.onload = function () {
-          if (M.libLoadedMs === null) M.libLoadedMs = nowMs();
-          window.mqtt ? resolve(window.mqtt) : next();
-        };
+        el.src = urls[i++];
+        el.onload = function () { resolve(); };
         el.onerror = next;
         document.head.appendChild(el);
       }
@@ -167,94 +181,154 @@
     });
   }
 
-  /* ---- open every relay at page load and keep them open ---- */
+  function ensureMqtt() {
+    if (window.mqtt) return Promise.resolve(window.mqtt);
+    return loadScript(MQTT_CDNS).then(function () {
+      if (!window.mqtt) throw new Error('mqtt missing');
+      return window.mqtt;
+    });
+  }
+
+  function ensurePubNub() {
+    if (window.PubNub) return Promise.resolve(window.PubNub);
+    return loadScript(PUBNUB_CDNS).then(function () {
+      if (!window.PubNub) throw new Error('pubnub missing');
+      return window.PubNub;
+    });
+  }
 
   function bootRelay() {
-    if (NET.lib) return;
-    ensureMqtt().then(function (lib) {
-      NET.lib = lib;
-      if (M.libLoadedMs === null) M.libLoadedMs = nowMs();
-      RELAYS.forEach(function (url) {
-        if (NET.opened[url]) return;
-        NET.opened[url] = true;
-        openRelay(lib, url);
+    var mqttCands = CANDIDATES.filter(function (c) { return c.kind === 'mqtt'; });
+    var pnCand = CANDIDATES.filter(function (c) { return c.kind === 'pubnub'; })[0];
+    CANDIDATES.forEach(function (c) { if (!NET.status[c.id]) NET.status[c.id] = { state: 'wait' }; });
+    if (mqttCands.length && !NET.opened.mqtt) {
+      NET.opened.mqtt = true;
+      ensureMqtt().then(function (lib) {
+        if (M.libLoadedMs === null) M.libLoadedMs = nowMs();
+        mqttCands.forEach(function (c) { openMqtt(lib, c); });
+      }).catch(function () {
+        mqttCands.forEach(function (c) { markStatus(c.id, 'down', { err: 'client library did not load' }); });
       });
-      setTimeout(function () {
-        if (!NET.clients.length && NET.armed) {
-          relayState('bad', 'No relay answered. Retrying automatically…', true);
-        }
-      }, 9000);
-    }).catch(function () {
-      NET.lib = null;
-      if (NET.armed) relayState('bad', 'The game library could not load. Retrying…', true);
-      setTimeout(bootRelay, 5000);
-    });
+    }
+    if (pnCand && !NET.opened.pubnub) {
+      NET.opened.pubnub = true;
+      ensurePubNub().then(function (PN) {
+        if (M.libLoadedMs === null) M.libLoadedMs = nowMs();
+        openPubNub(PN, pnCand);
+      }).catch(function () {
+        markStatus(pnCand.id, 'down', { err: 'client library did not load' });
+      });
+    }
   }
 
-  function openRelay(lib, url) {
-    var client;
+  function openMqtt(lib, cand) {
+    var link = { id: cand.id, label: cand.label, kind: 'mqtt', connected: false, sub: null };
+    var c;
     try {
-      client = lib.connect(url, {
-        clientId: 'pp_' + NET.myId + '_' + Math.floor(Math.random() * 100000),
-        clean: true,
-        reconnectPeriod: 2500,
-        connectTimeout: 5000,
-        keepalive: 30
+      c = lib.connect(cand.url, {
+        clientId: 'pp_' + NET.myId + '_' + cand.id + Math.floor(Math.random() * 1000),
+        clean: true, reconnectPeriod: 2500, connectTimeout: 6000, keepalive: 30
       });
-    } catch (e) { return; }
-
-    client._sub = null;
-
-    client.on('connect', function () {
-      if (NET.clients.indexOf(client) === -1) NET.clients.push(client);
-      NET.openMs[url] = nowMs();
+    } catch (e) { markStatus(cand.id, 'down', { err: 'could not open' }); return; }
+    link.raw = c;
+    markStatus(cand.id, 'wait');
+    c.on('connect', function () {
+      link.connected = true;
       if (M.relayOpenMs === null) M.relayOpenMs = nowMs();
-      ensureSubscribed(client);
+      markStatus(cand.id, 'up', { ms: nowMs(), err: '' });
+      if (NET.links.indexOf(link) === -1) NET.links.push(link);
+      ensureSubscribed(link);
       updatePlayButton();
     });
-
-    client.on('message', function (t, payload) {
-      if (t !== client._sub) return;
-      var msg = null;
-      try { msg = JSON.parse(payload.toString()); } catch (e) { return; }
-      // the same message arrives on both relays: take it once
-      if (msg.mid) {
-        if (NET.seen[msg.mid]) return;
-        NET.seen[msg.mid] = Date.now();
-      }
-      if (state.isHost) onHostMessage(msg);
-      else onClientMessage(msg);
+    c.on('message', function (t, payload) { if (t === link.sub) handlePayload(payload); });
+    c.on('close', function () {
+      link.connected = false;
+      link.sub = null;
+      var i = NET.links.indexOf(link);
+      if (i > -1) NET.links.splice(i, 1);
+      markStatus(cand.id, 'down', { err: 'connection closed' });
+      onLinkGone();
     });
-
-    client.on('close', function () {
-      var i = NET.clients.indexOf(client);
-      if (i > -1) NET.clients.splice(i, 1);
-      client._sub = null;                 // reconnect resubscribes
-      if (!NET.clients.length && NET.armed) {
-        NET.ready = false;
-        relayState('bad', 'Lost the relay. Reconnecting…', true);
-        updatePlayButton();
-      }
-    });
-
-    client.on('error', function () {});
+    c.on('error', function (e) { markStatus(cand.id, link.connected ? 'up' : 'down', { err: (e && e.message) || 'error' }); });
+    link.publish = function (t, msg, body) {
+      if (!c.connected) return;
+      try { c.publish(t, body, { qos: 0, retain: false }); } catch (e) {}
+    };
+    link.subscribe = function (t, cb) {
+      c.subscribe(t, { qos: 0 }, function (err) {
+        if (err) { markStatus(cand.id, 'down', { err: 'subscribe refused' }); return; }
+        cb();
+      });
+    };
+    link.unsubscribe = function (t) { try { c.unsubscribe(t); } catch (e) {} };
+    link.end = function () { try { c.end(true); } catch (e) {} };
   }
 
-  /* subscribe a warm client to whichever topic this device needs */
-  function ensureSubscribed(client) {
+  function openPubNub(PN, cand) {
+    var link = { id: cand.id, label: cand.label, kind: 'pubnub', connected: false, sub: null };
+    var pn;
+    try {
+      pn = new PN({ publishKey: 'demo', subscribeKey: 'demo', uuid: 'pp_' + NET.myId, ssl: true, autoNetworkDetection: true });
+    } catch (e) { markStatus(cand.id, 'down', { err: 'could not start' }); return; }
+    link.raw = pn;
+    markStatus(cand.id, 'wait');
+    pn.addListener({
+      status: function (s) {
+        if (!s || !s.category) return;
+        if (s.category === 'PNConnectedCategory' || s.category === 'PNNetworkUpCategory') {
+          if (!link.connected) {
+            link.connected = true;
+            if (M.relayOpenMs === null) M.relayOpenMs = nowMs();
+            markStatus(cand.id, 'up', { ms: nowMs(), err: '' });
+            if (NET.links.indexOf(link) === -1) NET.links.push(link);
+            ensureSubscribed(link);
+            updatePlayButton();
+          }
+        } else if (s.category === 'PNNetworkDownCategory' || s.category === 'PNDisconnectedCategory') {
+          link.connected = false;
+          var i = NET.links.indexOf(link);
+          if (i > -1) NET.links.splice(i, 1);
+          markStatus(cand.id, 'down', { err: 'connection lost' });
+          onLinkGone();
+        } else if (s.error) {
+          markStatus(cand.id, link.connected ? 'up' : 'down', { err: s.category });
+        }
+      },
+      message: function (m) {
+        if (!m || !link.sub || m.channel !== ch(link.sub)) return;
+        handlePayload(m.message);
+      }
+    });
+    try { pn.subscribe({ channels: [ch('pparty_idle_' + NET.myId)] }); } catch (e) {}
+    link.publish = function (t, msg) {
+      if (!link.connected) return;
+      try { pn.publish({ channel: ch(t), message: msg }); } catch (e) {}
+    };
+    link.subscribe = function (t, cb) {
+      try { pn.unsubscribeAll(); } catch (e) {}
+      try { pn.subscribe({ channels: [ch(t)] }); } catch (e) {}
+      cb();
+    };
+    link.unsubscribe = function () { try { pn.unsubscribeAll(); } catch (e) {} };
+    link.end = function () { try { pn.destroy(); } catch (e) {} };
+  }
+
+  function ensureSubscribed(link) {
     if (!NET.armed || !state.code) return;
     var want = topic(state.isHost ? 'to' : 'from');
-    if (client._sub === want) return;
-    var prev = client._sub;
-    client._sub = want;
-    if (prev) { try { client.unsubscribe(prev); } catch (e) {} }
-    client.subscribe(want, { qos: 0 }, function (err) {
-      if (err) { client._sub = null; return; }
-      if (!NET.ready) partyOnline();
-    });
+    if (link.sub === want) return;
+    link.sub = want;
+    link.subscribe(want, function () { if (!NET.ready) partyOnline(); });
   }
 
-  /* the party topic is live: start talking */
+  function onLinkGone() {
+    if (!NET.links.length && NET.armed) {
+      NET.ready = false;
+      relayState('bad', 'Lost the relay. Reconnecting…', true);
+      updatePlayButton();
+    }
+  }
+
   function partyOnline() {
     if (NET.ready) return;
     NET.ready = true;
@@ -278,46 +352,60 @@
 
   function publishHello() {
     if (state.isHost || !NET.armed) return;
-    if (!NET.clients.length) return;
+    if (!NET.links.length) return;
     NET.helloSent = true;
     publish({ t: 'hello', from: NET.myId, at: Date.now() }, 'to');
   }
 
-  /* a party code now exists: subscribe on every warm socket, in parallel */
   function armParty() {
     NET.armed = true;
     NET.ready = false;
     NET.sawLobby = false;
     NET.helloSent = false;
     clearInterval(NET.beat);
-    if (NET.clients.length) {
+    if (NET.links.length) {
       relayState('warn', state.isHost ? 'Setting up the party…' : 'Joining the party…', false);
     } else {
-      relayState('warn', 'Opening the relay…', true);
+      var anyDown = CANDIDATES.some(function (c) { return (NET.status[c.id] || {}).state === 'down'; });
+      relayState(anyDown ? 'bad' : 'warn', anyDown ? 'No relay has answered yet. Still trying every one…' : 'Opening the relays…', true);
     }
-    NET.clients.forEach(ensureSubscribed);
-    if (!state.isHost) publishHello();   // no waiting for the subscribe to land
+    NET.links.forEach(ensureSubscribed);
+    if (!state.isHost) publishHello();
     updatePlayButton();
   }
 
   var seq = 0;
   function publish(msg, suffix, retain) {
-    if (!NET.clients.length) return false;
+    if (!NET.links.length) return false;
     msg.mid = NET.myId + '-' + (++seq);
     var body = JSON.stringify(msg);
-    NET.clients.forEach(function (c) {
-      if (!c.connected) return;
-      try { c.publish(topic(suffix || 'to'), body, { qos: 0, retain: !!retain }); } catch (e) {}
+    var t = topic(suffix || 'to');
+    NET.links.forEach(function (l) {
+      if (!l.connected) return;
+      try { l.publish(t, msg, body, retain); } catch (e) {}
     });
     return true;
   }
 
-  /* drop the retained lobby so a stale one cannot greet a future party */
+  function handlePayload(p) {
+    var msg = null;
+    try {
+      msg = (typeof p === 'string') ? JSON.parse(p) : (p && typeof p.byteLength === 'number') ? JSON.parse(p.toString()) : p;
+    } catch (e) { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.mid) {
+      if (NET.seen[msg.mid]) return;
+      NET.seen[msg.mid] = Date.now();
+    }
+    if (state.isHost) onHostMessage(msg);
+    else onClientMessage(msg);
+  }
+
   function clearRetained() {
     if (!state.code) return;
-    NET.clients.forEach(function (c) {
-      if (!c.connected) return;
-      try { c.publish(topic('from'), '', { qos: 0, retain: true }); } catch (e) {}
+    NET.links.forEach(function (l) {
+      if (!l.connected || l.kind !== 'mqtt' || !l.raw || !l.raw.connected) return;
+      try { l.raw.publish(topic('from'), '', { qos: 0, retain: true }); } catch (e) {}
     });
   }
 
@@ -328,7 +416,7 @@
   }
 
   function toClients(msg, retain) {
-    if (!state.isHost) return;
+    if (state.isHost) return;
     publish(msg, 'from', retain);
   }
 
@@ -460,7 +548,7 @@
     }, true);
     renderRoles();
     updatePlayButton();
-    if (NET.clients.length) {
+    if (NET.links.length) {
       relayState('ok', countLine() + (state.phase === 'play' ? '' : ' · waiting for the rest'), false);
     }
   }
@@ -554,7 +642,7 @@
       btn.hidden = false;
       var n = filledCount();
       var need = rolesFor(state.mode).length;
-      var online = NET.ready && NET.clients.length > 0;
+      var online = NET.ready && NET.links.length > 0;
       btn.disabled = n < need || !online;
       $('#lobbyHint').textContent = !online
         ? 'The party needs the relay before it can start.'
@@ -573,7 +661,7 @@
 
   function startMatch() {
     if (!state.isHost || filledCount() < rolesFor(state.mode).length) return;
-    if (!NET.clients.length) { toast('Still connecting to the relay'); return; }
+    if (!NET.links.length) { toast('Still connecting to the relay'); return; }
     M.playTapMs = nowMs();
     M.frameMark = null;
     state.game.reset();
@@ -825,12 +913,12 @@
     }));
 
     $('#relayRetry').addEventListener('click', guard(function () {
-      NET.clients.forEach(function (c) { try { c.end(true); } catch (e) {} });
-      NET.clients = [];
+      NET.links.slice().forEach(function (l) { try { l.end(); } catch (e) {} });
+      NET.links = [];
       NET.opened = {};
-      NET.lib = null;
       NET.ready = false;
-      relayState('warn', 'Retrying…', false);
+      CANDIDATES.forEach(function (c) { NET.status[c.id] = { state: 'wait' }; });
+      relayState('warn', 'Retrying every relay…', false);
       bootRelay();
     }));
 
@@ -872,7 +960,7 @@
 
     $('#leaveBtn').addEventListener('click', function () {
       if (state.isHost) clearRetained();
-      NET.clients.forEach(function (c) { try { c.end(true); } catch (e) {} });
+      NET.links.forEach(function (l) { try { l.end(); } catch (e) {} });
       location.reload();
     });
 
